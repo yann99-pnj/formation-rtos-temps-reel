@@ -1,0 +1,326 @@
+@part Comprendre | Ce que veut dire « temps réel ».
+# tempsreel | Le temps réel | Rapide ou à l'heure ?
+lead: Un train peut rouler à 300 km/h et arriver en retard. Un autre, lent, arrive toujours à la minute près. Le temps réel, c'est le second.
+but: Distinguer rapidité et ponctualité, et classer une échéance.
+prep: Le module Systèmes embarqués, ou des bases solides en C.
+## La définition
+Un système est **temps réel** si un résultat juste qui arrive trop tard est un résultat **faux**. La vitesse moyenne ne compte pas. Ce qui compte, c'est le **pire cas**.
+@table Type | Une échéance ratée… | Exemple
+Dur | Est une panne, parfois un accident | Airbag, frein, commande de vol
+Ferme | Rend le résultat inutile, sans danger | Tri de pièces : la pièce est passée
+Mou | Dégrade la qualité | Vidéo, interface
+@end
+## Pourquoi un PC n'est pas temps réel
+Ton PC est mille fois plus rapide qu'une petite puce. Mais il peut s'arrêter 50 ms pour une mise à jour, une page de mémoire ou un antivirus. En moyenne, il est excellent. Au pire, il ne promet rien.
+## Trois mots à ne plus confondre
+- **Période** $T$ : la tâche revient toutes les $T$ ms.
+- **Pire durée d'exécution** $C$ (WCET) : le temps de calcul, au pire.
+- **Échéance** $D$ : le délai maximal pour finir. Souvent, $D = T$.
+La **gigue** est la variation de l'instant où la tâche agit vraiment. Une boucle de régulation la supporte mal.
+@sim hero
+Trois tâches, un seul processeur. Augmente les durées jusqu'à ce qu'une case devienne rouge. Puis change de règle.
+? Un distributeur de billets : dur, ferme ou mou ? | Mou. Trois secondes de plus agacent, sans plus. Mais son tapis de comptage des billets, lui, est ferme.
+? « Mon calcul prend 2 ms en moyenne. » Est-ce une information utile ? | Pas pour prouver une échéance. Il faut le pire cas : mémoire cache vide, branches les plus longues, interruptions.
+# taches | Les tâches | Des tâches et un noyau
+lead: Écrire quatre programmes simples, chacun dans sa boucle, et les laisser croire qu'ils ont le processeur pour eux seuls. Le noyau s'occupe du reste.
+but: Créer des tâches FreeRTOS et prédire laquelle s'exécute.
+prep: Le temps réel.
+## Quatre états
+@flow Prête::elle attend le processeur | En cours::une seule à la fois | Bloquée::elle attend un délai ou une donnée | Suspendue::mise de côté
+**La règle unique de l'ordonnanceur** : parmi les tâches prêtes, la plus prioritaire s'exécute. **Tout de suite.** Elle coupe les autres s'il le faut : c'est la **préemption**.
+@code 01_taches.c
+Lis les dates. Le calcul long commence, et toutes les 20 ms environ, la tâche urgente le coupe, travaille 2 ms, puis se rendort. La tâche longue ne s'en aperçoit pas.
+> **La faute du débutant** : une tâche prioritaire qui ne se bloque jamais. Toutes les autres meurent de faim. **Chaque tâche doit attendre quelque chose** dans sa boucle.
+## Ce que coûte une tâche
+Chacune a sa propre **pile** : 200 octets à plusieurs kilo-octets. Changer de tâche prend quelques microsecondes : on sauve les registres, on restaure ceux de l'autre.
+`uxTaskGetStackHighWaterMark` donne la marge de pile jamais utilisée. Regarde-la **avant** de livrer. L'option `configCHECK_FOR_STACK_OVERFLOW` attrape beaucoup de débordements.
+## Combien de tâches ?
+Une par **rythme** ou par **événement**, pas une par fonction. Trois à huit suffisent à la plupart des robots.
+> **À propos de ces programmes.** Ils tournent sur le vrai noyau FreeRTOS, porté sous Linux. Les décisions sont les mêmes que sur une carte. Les durées peuvent varier d'une ou deux millisecondes, car Linux, lui, n'est pas temps réel.
+? Deux tâches de même priorité ne se bloquent jamais. Que se passe-t-il ? | Elles se partagent le temps, un tic chacune. Les tâches moins prioritaires ne tournent jamais.
+? Faut-il une tâche pour faire clignoter une LED ? | Non : un minuteur logiciel suffit, sans pile à lui.
+# temps | La période | Tenir un rythme
+lead: `vTaskDelay(10)` ne veut pas dire « toutes les 10 ms ». Cela veut dire « 10 ms après avoir fini ». La différence s'accumule.
+but: Écrire une tâche vraiment périodique.
+prep: Les tâches.
+@code 02_periode.c
+Le calcul dure 3 ms. Avec `vTaskDelay`, la période réelle devient 12 ms : 50 tours en 601 ms. Avec `vTaskDelayUntil`, le noyau calcule le prochain réveil **à partir du précédent** : exactement 500 ms.
+Pour une régulation, c'est essentiel : le gain intégral et la dérivée supposent une période constante.
+## Le tic
+Le noyau compte en **tics**, souvent 1 ms. Un délai de 1 tic dure donc entre 0 et 1 ms. Pour des durées plus fines, prends un minuteur matériel.
+`pdMS_TO_TICKS(10)` convertit. N'écris jamais le nombre de tics à la main : le jour où la fréquence change, tout devient faux.
+? Tic à 100 Hz. Que vaut `vTaskDelay(pdMS_TO_TICKS(5))` ? | 0 tic : 5 ms est plus court qu'un tic. La tâche ne se bloque pas. Piège classique.
+@part Faire coopérer | Échanger sans se marcher dessus.
+# files | Les files | Se passer des données
+lead: Le capteur mesure vite, par à-coups. Le traitement est lent et régulier. Entre les deux, une file d'attente absorbe les vagues.
+but: Dimensionner une file et décider quoi faire quand elle est pleine.
+prep: Les tâches.
+## Plus qu'un tableau
+Une file de FreeRTOS **copie** la donnée et **réveille** la tâche qui attend. Tant qu'elle est vide, le consommateur dort, sans consommer un cycle.
+@code 03_file.c
+Les mesures arrivent par paquets de 12, toutes les 5 ms, et il faut 15 ms pour en traiter une. La file se remplit, puis se vide pendant la pause. Aucune perte, mais regarde l'**âge** : jusqu'à 88 ms. Une file ne supprime pas le retard, elle le cache.
+@sim file
+## Dimensionner
+Sur la durée, le consommateur doit être plus rapide que le producteur, sinon **aucune** taille ne suffit. La file n'absorbe que la pointe :
+= N \ge \text{arrivées pendant la pointe} - \text{traitées pendant la pointe}
+## Et si elle est pleine ?
+Le dernier paramètre de `xQueueSend` est le temps d'attente. Dans un capteur ou une interruption : **zéro**, et on compte la perte. Pour une position, on veut la dernière valeur seulement : une file de taille 1 avec `xQueueOverwrite`.
+> **Depuis une interruption**, utilise les fonctions en `FromISR`. Elles ne bloquent jamais.
+? Rafale de 30 messages à 1 par ms, traitement de 4 ms. Taille minimale ? | En 30 ms, 7 sont traités : il en reste 23. On prend 32.
+? Que mettre dans la file : une image de 100 Ko ou son adresse ? | L'adresse, car la file copie. Mais il faut alors décider qui libère l'image, et quand.
+# exclusion | Les verrous | L'exclusion et l'inversion de priorité
+lead: En 1997, sur Mars, un robot redémarrait sans raison. Une tâche peu importante bloquait la plus importante. Les ingénieurs l'ont corrigé depuis la Terre, en activant une option.
+but: Protéger une ressource sans piéger les tâches urgentes.
+prep: Les tâches.
+## Le problème
+Deux tâches écrivent sur le même bus. La première est coupée au milieu, la seconde parle : la trame est illisible. Il faut un **mutex**, une clé unique : qui la tient parle, les autres attendent.
+## Le piège
+@sim inversion
+- La tâche **basse** prend la clé.
+- La **haute** arrive, veut la clé, attend. Normal, ce sera court.
+- La **moyenne** se réveille. Elle est plus prioritaire que la basse, et la coupe. Longtemps.
+- La haute attend donc la moyenne, qui n'a **rien à voir** avec la clé.
+C'est l'**inversion de priorité**. Le remède : l'**héritage**. Tant que la basse tient la clé que veut la haute, elle emprunte sa priorité.
+@code 04_inversion.c
+90 ms contre 5. La seule différence : `xSemaphoreCreateMutex` au lieu de `xSemaphoreCreateBinary`.
+@table Outil | Pour | Héritage
+Mutex | Protéger une ressource | Oui
+Sémaphore binaire | **Signaler** un événement | Non
+Sémaphore compteur | Compter des places ou des événements | Non
+Notification | Réveiller une tâche précise, très vite | Non
+@end
+## Tenir la clé le moins longtemps possible
+Copie la donnée sous le verrou, rends-le, puis calcule. Encore mieux : **une seule tâche** possède le bus, et les autres lui envoient des messages par une file. Plus de partage, plus de verrou.
+? Pourquoi pas un simple `taskENTER_CRITICAL()` ? | Il coupe les interruptions : parfait pour trois lignes, désastreux pour une écriture de 5 ms.
+? Un mutex peut-il être rendu dans une interruption ? | Non. L'héritage suppose un propriétaire, et une interruption n'est pas une tâche.
+# interblocage | L'interblocage | Quand tout le monde attend tout le monde
+lead: Deux personnes face à face dans un couloir étroit. Chacune attend que l'autre recule. Aucune n'a tort, et rien ne bouge plus.
+but: Reconnaître un interblocage et l'empêcher par construction.
+prep: Les verrous.
+La tâche A tient le bras et veut la caméra. La tâche B tient la caméra et veut le bras. C'est fini, pour toujours.
+@code 05_interblocage.c
+Il faut **quatre conditions à la fois** : exclusion, garder une clé en attendant l'autre, pas de reprise forcée, et une attente circulaire. Casse n'importe laquelle, et le problème disparaît.
+- **Le meilleur remède : un ordre fixe.** Tout le monde prend le bras avant la caméra. L'attente circulaire devient impossible. Résultat : 40 réussites, 0 blocage.
+- **Un délai maximal** : on renonce, on rend tout, on recommence. Cela marche, mais la moitié des essais échouent.
+- **Une seule clé** pour les deux.
+> `portMAX_DELAY` veut dire « attendre pour toujours ». Dans un système critique, pose-toi la question à chaque fois : et si cela n'arrive jamais ?
+? Une tâche prend deux fois de suite le même mutex. Que se passe-t-il ? | Elle s'attend elle-même. Il faut un mutex récursif, ou mieux, revoir le découpage.
+@part Prouver | Calculer avant de construire.
+# ordonnancement | Ordonnancement | Qui passe en premier ?
+lead: Donner la plus haute priorité à la tâche la plus importante semble évident. C'est faux, et on peut le démontrer.
+but: Appliquer RM et EDF, et utiliser le test de charge.
+prep: La période.
+## La charge
+= U = \sum_i \frac{C_i}{T_i}
+Au-dessus de 1, c'est impossible, quelle que soit la règle. En dessous, tout dépend de l'ordre.
+## Deux règles
+- **RM** (*Rate Monotonic*) : période courte, priorité haute. Fixée une fois pour toutes. C'est **la meilleure** des règles à priorités fixes, si $D = T$.
+- **EDF** : à chaque instant, l'échéance la plus proche passe. Priorités mouvantes. Tient jusqu'à $U = 1$.
+Pour RM, une condition **suffisante** :
+= U \le n\left(2^{1/n}-1\right)
+0,83 pour deux tâches, 0,78 pour trois, 0,69 pour beaucoup.
+@code 06_ordonnancement.py
+- Premier jeu, charge 0,67 : sous la borne, sans surprise.
+- Deuxième, 0,97 : RM rate une échéance, EDF tient.
+- Troisième, 1,10 : personne ne peut.
+> **Entre la borne et 1**, RM peut tenir ou non. La borne ne conclut pas : il faut calculer les temps de réponse (leçon suivante).
+## Pourquoi RM domine quand même
+Priorités fixes, noyau plus simple, et surtout un comportement prévisible en **surcharge** : la tâche la plus lente souffre, toujours la même. Avec EDF, tout peut s'écrouler ensemble.
+? C = 1, 2, 3 et T = 5, 10, 20. RM tient-il ? | $U = 0{,}2+0{,}2+0{,}15 = 0{,}55 \lt 0{,}78$ : oui, garanti.
+? La tâche la plus importante a une période de 1 s, une autre de 5 ms. Qui est prioritaire ? | Celle de 5 ms. Servie en premier, elle retarde l'autre de presque rien. L'inverse la ferait échouer.
+# reponse | Temps de réponse | La preuve par le calcul
+lead: Une simulation montre que ça marche. Un calcul **prouve** que ça marchera toujours. Celui-ci tient sur une ligne.
+but: Calculer un temps de réponse au pire.
+prep: Ordonnancement et Les verrous.
+## Le pire moment
+Pour une tâche, le pire est de démarrer **en même temps** que toutes les plus prioritaires. Pendant qu'elle travaille, elles reviennent la couper :
+= R_i = C_i + B_i + \sum_{j\,\text{plus prioritaire}} \left\lceil\frac{R_i}{T_j}\right\rceil C_j
+- $C_i$ : son propre calcul.
+- $B_i$ : l'attente d'un verrou tenu par une moins prioritaire. Avec héritage, une seule fois, la plus longue.
+- La somme : combien de fois chaque tâche urgente revient pendant $R_i$.
+$R$ apparaît des deux côtés. On part de $C_i + B_i$ et on **répète** jusqu'à ce que le nombre ne bouge plus.
+## À la main
+Navigation : $C = 25$, $B = 2$. Deux tâches la coupent : $(2, 10)$ et $(4, 20)$.
+@table Essai | Calcul | R
+Départ | $25+2$ | 27
+1 | $27 + \lceil2{,}7\rceil\times2 + \lceil1{,}35\rceil\times4$ | 41
+2 | $27 + 5\times2 + 3\times4$ | 49
+3 | $27 + 5\times2 + 3\times4$ | 49, stable
+@end
+49 ms au pire, pour une échéance de 100. Prouvé.
+> **Le maillon faible : C.** Mesure la pire durée sur la vraie carte, entrées les plus défavorables, puis ajoute une marge. Un calcul exact sur un nombre faux est faux.
+? Tâche seule avec C = 3, coupée par (1, 4). R ? | $3 \to 3+1 = 4 \to 3+\lceil4/4\rceil = 4$. Stable : 4.
+? R dépasse D pour la tâche la plus lente. Trois actions ? | Raccourcir les calculs, allonger une période qui peut l'être, déplacer un travail vers une tâche de fond, ou changer de processeur.
+@part Systèmes critiques | Quand une panne coûte une vie.
+# redondance | La redondance | Doubler, tripler, voter
+lead: Un avion de ligne a plusieurs calculateurs de vol. Pas parce qu'ils tombent souvent en panne, mais parce que cela arrivera.
+but: Calculer la fiabilité d'un vote et connaître sa limite.
+prep: La leçon Sûreté du module Systèmes embarqués aide.
+## La fiabilité
+Avec un taux de panne $\lambda$ constant, la probabilité de fonctionner encore après $t$ :
+= R(t) = e^{-\lambda t}
+@sim vote
+@code 07_fiabilite.py
+**Étonnant** : après 10 000 h, le vote 2 sur 3 est **pire** qu'un seul appareil. Avec trois, on a plus de pannes. Le vote gagne sur les missions courtes, puis il faut réparer. Un avion répare entre deux vols.
+@table Montage | Tolère | Sait qui se trompe
+Deux, comparés | Rien, mais **détecte** | Non : on s'arrête
+Trois, vote | Une panne | Oui
+Deux, un de secours | Une panne détectée | Il faut un détecteur
+@end
+Pour des mesures, vote par la **médiane** : une valeur folle ne peut jamais gagner. La moyenne, elle, donne 96,8 degrés avec deux capteurs à 20.
+## La cause commune
+Trois calculateurs identiques ont le même bug, au même instant. La redondance ne protège **pas** des erreurs de conception. D'où la diversité : processeurs, langages et équipes différents.
+## Le chien de garde
+Un minuteur indépendant redémarre la puce si le programme ne donne plus signe de vie. Le projet 3 montre comment le nourrir correctement.
+? $\lambda = 10^{-5}$ par heure, mission de 10 h. Fiabilité d'un appareil, puis du vote ? | $R = 0{,}9999$. Vote : $3R^2-2R^3 \approx 1-3\times10^{-8}$. Trois mille fois moins de pannes.
+? Deux capteurs de pression donnent 2,0 et 5,0 bar. Que faire ? | On sait qu'il y a une panne, sans savoir où. État sûr, ou un troisième indice : un modèle, l'historique, la vraisemblance.
+# conception | Concevoir | Du cahier des charges aux tâches
+lead: On ne commence pas par écrire des tâches. On commence par une feuille, des événements et des délais.
+but: Découper un système en tâches et choisir ses communications.
+prep: Toutes les leçons précédentes.
+## La méthode
+- **Lister** les événements et leurs délais. « L'obstacle doit arrêter le moteur en 50 ms. »
+- **Regrouper** par rythme : même période, même tâche.
+- **Placer** le très court dans les interruptions, le reste dans les tâches.
+- **Relier** par des files, plutôt que par des variables partagées.
+- **Ranger** par RM.
+- **Calculer** les temps de réponse. Recommencer.
+- **Mesurer** sur la carte, et comparer.
+## Le délai de bout en bout
+Un obstacle traverse plusieurs étages : capteur (20 ms), décision (20 ms), moteur (10 ms). Au pire, chaque étage vient juste de **rater** la donnée et la prend au tour suivant :
+= L \approx \sum_i (T_i + R_i)
+Ici environ $20+9+20+12+10+5 = 76$ ms : les 50 ms ne sont **pas** tenus. Remède : un chemin direct, où le capteur réveille le moteur par une notification.
+## Quel RTOS ?
+@table Système | Pour
+FreeRTOS | Le plus répandu, petit, sur presque toutes les puces
+Zephyr | Plus complet : pilotes, réseau, Bluetooth
+Linux avec PREEMPT_RT | Gros calculs, délais autour de 100 µs
+QNX, VxWorks | Automobile, spatial, certifiés
+@end
+**micro-ROS** fait tourner un nœud ROS 2 sur FreeRTOS : la carte moteur devient un nœud comme les autres.
+? Où mettre le calcul d'un chemin de 300 ms dans un robot ? | Dans une tâche de basse priorité, qui publie son résultat quand il est prêt. Ou sur un autre processeur. Jamais dans la boucle de commande.
+@part Projets | Trois programmes sur le vrai noyau.
+# projet1 | Quatre tâches | Projet 1 : le robot et ses priorités
+lead: Même robot, mêmes calculs, même processeur chargé à 73 %. Avec un ordre, tout est parfait. Avec l'autre, l'asservissement rate 152 échéances en cinq secondes.
+but: Mesurer l'effet des priorités sur un vrai noyau.
+prep: Ordonnancement.
+## 1. Les tâches
+@table Tâche | Calcul | Période
+Asservissement des roues | 2 ms | 10 ms
+Capteurs | 4 ms | 20 ms
+Navigation | 25 ms | 100 ms
+Télémétrie | 40 ms | 500 ms
+@end
+## 2. Le programme
+Une seule fonction, `periodique`, sert aux quatre. Ses paramètres viennent d'une table : ajouter une tâche, c'est ajouter une ligne.
+@code projet1_robot.c
+## 3. Lire le résultat
+**Selon la période** : l'asservissement répond en 2 ms au pire. La télémétrie attend un peu, et personne ne s'en plaint.
+**Selon l'importance ressentie** : « la télémétrie, c'est ce que voit le client ». Elle passe devant, calcule 40 ms d'un trait, et les roues ne sont plus commandées pendant ce temps. À 0,5 m/s, le robot parcourt 3 cm en aveugle, plusieurs fois par seconde.
+La charge n'a pas changé d'un cheveu. **Seul l'ordre** a changé.
+## 4. Travaux
+- Ajoute un mutex partagé entre asservissement et télémétrie, tenu 5 ms. Que devient la pire réponse ?
+- Monte la navigation à 45 ms. Est-ce encore tenable ? Vérifie avec le projet 2.
+- Affiche la gigue : l'écart entre deux débuts de l'asservissement.
+# projet2 | Analyse | Projet 2 : prouver avant de construire
+lead: Le client demande : « Êtes-vous sûr ? » Tu peux répondre « on a testé pendant une heure ». Ou lui tendre une preuve.
+but: Écrire un outil d'analyse et chercher la marge.
+prep: Temps de réponse.
+## 1. Le programme
+@code projet2_analyse.py
+## 2. Comparer à la mesure
+@table Tâche | Prouvé au pire | Mesuré (projet 1)
+Asservissement | 5 ms | 2 ms
+Capteurs | 9 ms | 4 ms
+Navigation | 49 ms | 32 ms
+Télémétrie | 154 ms | 56 ms
+@end
+Le calcul est **toujours au-dessus** de la mesure, et c'est normal. Il compte l'attente d'un verrou, que le projet 1 n'a pas, et le pire alignement, qui ne s'est pas produit en cinq secondes. Il se produira un jour. Une mesure ne prouve que ce qu'elle a vu.
+## 3. La marge
+Le nombre le plus utile est l'avant-dernière ligne : tous les calculs peuvent s'allonger de **36 %**. C'est ta réserve pour les futures fonctions. En dessous de 20 %, méfie-toi.
+## 4. Travaux
+- Donne à la télémétrie une échéance de 150 ms. Le jeu tient-il encore ?
+- Ajoute une cinquième tâche et trouve sa plus grande durée admissible.
+- Écris la version EDF : il suffit de vérifier $U \le 1$. Que perd-on ?
+# projet3 | Surveillance | Projet 3 : un gardien pour chaque tâche
+lead: La boucle principale tourne, le chien de garde est content. Pourtant, la tâche capteur est bloquée depuis une minute, et le robot avance avec une vieille mesure.
+but: Surveiller chaque tâche et graduer la réaction.
+prep: Redondance et Les tâches.
+## 1. L'idée
+Chaque tâche laisse un **signe de vie** daté, à la fin de son travail. Un gardien très prioritaire et très court vérifie les âges. Il ne nourrit le chien de garde matériel que si **tout le monde** va bien.
+@code projet3_surveillance.c
+## 2. Trois réactions
+@table Tâche | Réaction
+Non vitale | Relancer, deux fois au plus
+Non vitale, qui retombe | Abandonner, continuer sans elle
+**Vitale** | Moteurs coupés, tout de suite
+@end
+Pourquoi limiter les relances ? Une tâche qui meurt sans cesse a une vraie cause. La relancer à l'infini la cache.
+## 3. Lire le résultat
+La radio bloquée est relancée au bout de 0,4 s : le robot n'a rien senti. Le capteur bloqué provoque l'arrêt en moins de 70 ms.
+> **L'erreur à ne jamais faire** : nourrir le chien de garde dans une interruption de minuteur. Elle continue de tourner quand toutes les tâches sont mortes.
+Et le gardien, qui le garde ? Le chien de garde **matériel** : si le gardien meurt, plus personne ne le nourrit, et la puce redémarre.
+## 4. Travaux
+- Ajoute une panne où la tâche tourne, mais publie toujours la même valeur. Le gardien la voit-il ?
+- Enregistre la cause de l'arrêt, pour la lire au redémarrage.
+- Combien de temps, au pire, entre la panne du capteur et la coupure ? Calcule-le, puis mesure.
+@part Réviser | Pour l'examen et pour plus tard.
+# examen | Examen corrigé | Un sujet d'examen, corrigé
+lead: Un drone de livraison. Cherche avant d'ouvrir.
+but: Enchaîner les méthodes du cours.
+prep: Toutes les leçons.
+## Le sujet
+Stabilisation : 1 ms toutes les 4. Fusion des capteurs : 2 ms toutes les 10. Guidage : 8 ms toutes les 40. Radio : 10 ms toutes les 200.
+? 1. Dur, ferme ou mou, pour chaque tâche ? | Stabilisation : dur. Fusion : dur, elle nourrit la stabilisation. Guidage : ferme. Radio : mou, avec une procédure si elle se perd.
+? 2. Charge ? Le test RM conclut-il ? | $0{,}25+0{,}2+0{,}2+0{,}05 = 0{,}70$. Borne pour 4 tâches : 0,757. Oui, garanti (sans verrou).
+? 3. Temps de réponse du guidage, avec un blocage de 1 ms ? | $9 \to 9+3\times1+1\times2 = 14 \to 9+4+4 = 17 \to 9+5+4 = 18 \to 9+5+4 = 18$ ms.
+? 4. Fusion et guidage partagent une position de 24 octets. Comment ? | Un mutex tenu le temps d'une copie, ou une file de taille 1 avec écrasement.
+? 5. La radio tient ce mutex et la stabilisation en a besoin. Risque et remède ? | Inversion de priorité. Mutex avec héritage, et surtout retirer ce partage : la stabilisation ne doit attendre personne.
+? 6. L'ISR du gyromètre lit 14 octets en I2C, 0,4 ms. Avis ? | Trop long pour une interruption. L'ISR notifie une tâche, qui lance un transfert par DMA.
+? 7. Trois gyromètres donnent 1,2 ; 1,3 ; 85,0 °/s. Que retenir, et que faire ensuite ? | Médiane : 1,3. Déclarer le troisième suspect, l'écarter après plusieurs écarts, et signaler que la tolérance est désormais perdue.
+? 8. La radio est muette depuis 2 s. Que doit faire le drone ? | Pas couper les moteurs : l'état sûr d'un drone est un vol stationnaire, puis un retour ou un atterrissage.
+? 9. $\lambda = 2\times10^{-4}$ par heure pour un calculateur. Fiabilité sur un vol de 5 h, seul, puis avec vote 2 sur 3 ? | $e^{-0{,}001} = 0{,}9990$. Vote : $3R^2-2R^3 = 0{,}999997$.
+? 10. Où nourrir le chien de garde ? | Dans une tâche de surveillance, après avoir vérifié le signe de vie de chaque tâche vitale.
+# memo | Formulaire | Formulaire et glossaire
+lead: L'essentiel, sur une page.
+but: Retrouver une fonction ou une formule en dix secondes.
+prep: Rien.
+## Formules
+@table Sujet | Formule
+Charge | $U = \sum C_i/T_i$
+Borne RM | $n(2^{1/n}-1)$
+EDF | $U \le 1$
+Temps de réponse | $R = C + B + \sum\lceil R/T_j\rceil C_j$
+Bout en bout | $\sum(T_i + R_i)$
+Fiabilité | $e^{-\lambda t}$
+Vote 2 sur 3 | $3R^2-2R^3$
+@end
+## FreeRTOS
+@table Je veux | Fonction
+Créer une tâche | `xTaskCreate`
+Attendre | `vTaskDelay`, `vTaskDelayUntil`
+Envoyer, recevoir | `xQueueSend`, `xQueueReceive`
+Protéger | `xSemaphoreCreateMutex`, `xSemaphoreTake`, `xSemaphoreGive`
+Réveiller une tâche | `xTaskNotifyGive`, `ulTaskNotifyTake`
+Depuis une interruption | Les mêmes, avec `FromISR`
+Minuteur logiciel | `xTimerCreate`, `xTimerStart`
+Marge de pile | `uxTaskGetStackHighWaterMark`
+@end
+## Diagnostic
+@table Symptôme | Cherche
+Une tâche ne tourne jamais | Une plus prioritaire qui ne se bloque pas
+Blocage total | Interblocage, ou attente infinie
+Plantage au hasard | Pile trop petite, fonction sans `FromISR` dans une ISR
+Retards irréguliers | Inversion de priorité, section critique trop longue
+Rythme qui glisse | `vTaskDelay` au lieu de `vTaskDelayUntil`
+@end
+## Glossaire
+@table Mot | Sens | En anglais
+Échéance | Instant limite | deadline
+Préemption | Couper une tâche pour une plus urgente | preemption
+Gigue | Variation du rythme | jitter
+Pire durée | Temps de calcul au pire | WCET
+Héritage de priorité | Prêter sa priorité au détenteur du verrou | priority inheritance
+Interblocage | Attente circulaire | deadlock
+Famine | Tâche qui n'obtient jamais le processeur | starvation
+@end
